@@ -8,6 +8,7 @@ import requests
 import multiprocessing
 import json
 import re
+import gc
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
     QLabel, QPushButton, QListWidget, QProgressBar, QTextEdit, 
@@ -83,6 +84,22 @@ def worker_process(gpu_id: int, job_queue: multiprocessing.Queue, result_queue: 
                 is_idle = True
             continue
         if job == "QUIT": break
+        if isinstance(job, dict) and job.get("type") == "unload":
+            # 1. Whisper 모델 언로드
+            if whisper_model is not None:
+                whisper_model = None
+                gc.collect()
+                result_queue.put({"type": "log", "worker": gpu_id, "msg": f"[GPU {gpu_id}] Whisper 모델 VRAM 회수 완료"})
+            
+            # 2. 로컬 Ollama 모델 언로드 (추가 확인)
+            try:
+                res_ps = requests.get(f"http://127.0.0.1:{ollama_port}/api/ps", timeout=2)
+                for m in res_ps.json().get("models", []):
+                    requests.post(f"http://127.0.0.1:{ollama_port}/api/generate", json={"model": m["name"], "keep_alive": 0}, timeout=5)
+                result_queue.put({"type": "log", "worker": gpu_id, "msg": f"[GPU {gpu_id}] Ollama 모델 VRAM 회수 완료"})
+            except:
+                pass
+            continue
 
         task_type = job.get("type")
         video_path = job.get("path")
@@ -138,7 +155,7 @@ def worker_process(gpu_id: int, job_queue: multiprocessing.Queue, result_queue: 
                     explicit_appendix = (
                         "[초정밀 분석 규칙 (중요)]\n"
                         "만약 성적 행위나 노출 장면이 포함되어 있다면, 다음 항목들을 해부학적/기계적인 관점에서 극도로 집요하고 노골적으로 기록하세요:\n"
-                        "1. 등장인물의 성별과 현재 섹스체위(예: 여성상위, 정상위, 후배위 등)\n"
+                        "1. 등장인물의 성별과 현재 섹스체위(예: 여성상위, 정상위, 후배위 등),남자의 손이 여자의 신체부위를 어떻게 잡고 있는지, 여자의 팔과 다리가 어떤 모양인지 상세히 묘사\n"
                         "2. 남녀의 구체적인 신체 접촉 부위와 신체의 굴곡, 땀방울이 맺힌 상태\n"
                         "3. 신체 부위(보지, 자지, 젖가슴, 젖꼭지, 엉덩이, 다리, 손, 손을 잡는 형태와 부위 등)를 매우 자세히 묘사하세요. 또한 성기의 노출 여부, 결합 상태 및 마찰(움직임)의 형태를 기계적으로 기록하세요.\n"
                         "4. 주인공들의 일그러지거나 쾌락을 느끼는 구체적인 얼굴 표정과 호흡의 흔적\n"
@@ -529,18 +546,25 @@ class VocaVisionApp(QMainWindow):
     def add_log(self, m): self.log_view.append(m)
     
     def unload_models(self):
-        try:
-            res = requests.get("http://127.0.0.1:11434/api/ps", timeout=2)
-            active_models = res.json().get("models", [])
-            if not active_models:
-                self.add_log("[SYSTEM] 현재 VRAM에 로드된 AI 모델이 없습니다.")
-                return
-            for m in active_models:
-                m_name = m["name"]
-                requests.post("http://127.0.0.1:11434/api/generate", json={"model": m_name, "keep_alive": 0})
-                self.add_log(f"[SYSTEM] 모델 언로드 완료: {m_name} (VRAM 100% 회수됨)")
-        except Exception as e:
-            self.add_log(f"[ERROR] 모델 언로드 시도 중 오류 발생: {e}")
+        # 모든 Ollama 포트에 대해 언로드 수행 (포트 11434, 11435 ...)
+        for i in range(2):
+            port = 11434 + i
+            try:
+                res = requests.get(f"http://127.0.0.1:{port}/api/ps", timeout=2)
+                active_models = res.json().get("models", [])
+                if active_models:
+                    for m in active_models:
+                        m_name = m["name"]
+                        requests.post(f"http://127.0.0.1:{port}/api/generate", json={"model": m_name, "keep_alive": 0})
+                        self.add_log(f"[SYSTEM] GPU {i} (Port {port}) 모델 언로드 완료: {m_name}")
+                else:
+                    self.add_log(f"[SYSTEM] GPU {i} (Port {port}) VRAM에 로드된 Ollama 모델이 없습니다.")
+            except Exception as e:
+                self.add_log(f"[ERROR] GPU {i} 모델 언로드 시도 중 오류 발생: {e}")
+        
+        # 워커 프로세스에게 Whisper 모델 언로드 명령 전송 (모든 워커가 받을 수 있도록 워커 수만큼 전송)
+        for _ in range(2):
+            self.job_queue.put({"type": "unload"})
 
 if __name__ == '__main__':
     multiprocessing.freeze_support()
